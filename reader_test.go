@@ -287,7 +287,7 @@ func TestReaderChunksBreakThenClose(t *testing.T) {
 	})
 }
 
-// filterRow is one row of a filter test, as its timestamp in nanoseconds and
+// filterRow holds one row of a filter test: its timestamp in nanoseconds and
 // its "v" value.
 type filterRow struct {
 	ns int64
@@ -335,9 +335,12 @@ type drawnFilterValue struct {
 	matches bool
 }
 
-// drawFilterValues draws "v" values on both sides of threshold, at least one
-// of them above it, in a drawn order.
+// drawFilterValues draws "v" values on both sides of threshold, in a drawn
+// order. At least one value lies above it. A table without a matching row
+// yields no chunk or record. The rows grouped by table would then have no key
+// for that table, while the expected rows have one.
 func drawFilterValues(rt *rapid.T, threshold int64, label string) []drawnFilterValue {
+	// The bounds only keep each run small.
 	above := rapid.SliceOfN(rapid.Int64Range(threshold+1, threshold+1000), 1, 16).Draw(rt, label+"/above")
 	below := rapid.SliceOfN(rapid.Int64Range(threshold-1000, threshold), 0, 16).Draw(rt, label+"/below")
 
@@ -397,10 +400,13 @@ func sortFilterRows(rows map[string][]filterRow) map[string][]filterRow {
 func chunkRowsByTable(t testHelper, chunks []ReaderChunk) map[string][]filterRow {
 	rc, err := mergeReaderChunks(chunks)
 	require.NoError(t, err)
+	// Merging no chunks gives a chunk without columns to look up.
 	if rc.RowCount() == 0 {
 		return map[string][]filterRow{}
 	}
 
+	// The filter tests read without WithColumns, and such a reader puts
+	// "$table" in every chunk.
 	tables, err := GetColumnDataString(rc.data[columnOffset(t, rc, "$table")])
 	require.NoError(t, err)
 	values, err := GetColumnDataInt64(rc.data[columnOffset(t, rc, "v")])
@@ -434,6 +440,7 @@ func arrowRowsByTable(t testHelper, recs []arrow.RecordBatch) map[string][]filte
 		require.True(t, ok)
 		for i := range int(rec.NumRows()) {
 			name := tables.Value(i)
+			// "$timestamp" holds nanoseconds, the unit of filterRow.ns.
 			out[name] = append(out[name], filterRow{ns: int64(stamps.Value(i)), v: values.Value(i)})
 		}
 	}
@@ -460,6 +467,7 @@ func TestReaderFilterReturnsMatchingRows(t *testing.T) {
 		handle := newTestHandle(rt)
 
 		// 1. draw values on both sides
+		// The bounds only keep the drawn values small.
 		threshold := rapid.Int64Range(-1000, 1000).Draw(rt, "threshold")
 		firstDrawn := drawFilterValues(rt, threshold, "first")
 		secondDrawn := drawFilterValues(rt, threshold, "second")
