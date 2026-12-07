@@ -21,6 +21,7 @@ import (
 	"errors"
 	"fmt"
 	"iter"
+	"runtime"
 	"time"
 	"unsafe"
 )
@@ -445,8 +446,14 @@ func openBulkReader(h HandleType, options ReaderOptions) (C.qdb_reader_handle_t,
 	// table, so no range has to stand for "forever".
 	var cRangePtr *C.qdb_ts_range_t = nil
 
+	var pinner runtime.Pinner
+	defer pinner.Unpin()
+
 	if !options.rangeStart.IsZero() && !options.rangeEnd.IsZero() {
 		cRanges[0] = toQdbRange(options.rangeStart, options.rangeEnd)
+		// cgo lets C memory hold a Go pointer only to pinned memory, and the
+		// C table buffer holds this one until the call returns.
+		pinner.Pin(&cRanges[0])
 		cRangePtr = &cRanges[0]
 		cRangeCount = 1
 	}
