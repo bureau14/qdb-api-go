@@ -244,12 +244,9 @@ func TestHandleConnectWithoutAddress(t *testing.T) {
 }
 
 func TestHandleConnectAndClose(t *testing.T) {
-	h := newTestHandle(t)
-	// Test that Close() works - actual cleanup handled by newTestHandle()
-	err := h.Close()
-	if err != nil {
-		t.Errorf("Failed to close handle: %v", err)
-	}
+	_, closeHandle := newTestHandleWithClose(t)
+
+	require.NoError(t, closeHandle())
 }
 
 func TestHandleGetLastErrorOnSuccess(t *testing.T) {
