@@ -310,14 +310,13 @@ func newFilterTable(t testHelper, handle HandleType) string {
 	return tbl.alias
 }
 
-// filterWriterTable returns rows to push into table name, with one row per
+// newFilterWriterTable returns rows to push into table name, with one row per
 // second from the epoch.
-func filterWriterTable(t testHelper, name string, values []int64) (WriterTable, []filterRow) {
-	idx := make([]time.Time, len(values))
+func newFilterWriterTable(t testHelper, name string, values []int64) (WriterTable, []filterRow) {
+	idx := generateIndex(len(values), time.Unix(0, 0).UTC(), time.Second)
 	ws := make([]float64, len(values))
 	rows := make([]filterRow, len(values))
 	for i, v := range values {
-		idx[i] = time.Unix(int64(i), 0).UTC()
 		ws[i] = float64(i)
 		rows[i] = filterRow{ns: idx[i].UnixNano(), v: v}
 	}
@@ -338,10 +337,9 @@ type drawnFilterValue struct {
 	matches bool
 }
 
-// drawFilterTable creates a table, and draws its rows on both sides of
-// threshold. It returns the rows to push and the rows that match "v >
-// threshold", in timestamp order.
-func drawFilterTable(rt *rapid.T, handle HandleType, threshold int64, label string) (WriterTable, []filterRow) {
+// drawFilterValues draws "v" values on both sides of threshold, at least one
+// of them above it, in a drawn order.
+func drawFilterValues(rt *rapid.T, threshold int64, label string) []drawnFilterValue {
 	above := rapid.SliceOfN(rapid.Int64Range(threshold+1, threshold+1000), 1, 16).Draw(rt, label+"/above")
 	below := rapid.SliceOfN(rapid.Int64Range(threshold-1000, threshold), 0, 16).Draw(rt, label+"/below")
 
@@ -352,14 +350,23 @@ func drawFilterTable(rt *rapid.T, handle HandleType, threshold int64, label stri
 	for _, v := range below {
 		drawn = append(drawn, drawnFilterValue{v: v, matches: false})
 	}
-	drawn = rapid.Permutation(drawn).Draw(rt, label+"/order")
 
+	return rapid.Permutation(drawn).Draw(rt, label+"/order")
+}
+
+// drawnValues returns the "v" values of drawn, in order.
+func drawnValues(drawn []drawnFilterValue) []int64 {
 	values := make([]int64, len(drawn))
 	for i, d := range drawn {
 		values[i] = d.v
 	}
-	wt, rows := filterWriterTable(rt, newFilterTable(rt, handle), values)
 
+	return values
+}
+
+// drawnMatchingRows returns the rows whose value was drawn to match the
+// clause, where rows[i] holds drawn[i].
+func drawnMatchingRows(drawn []drawnFilterValue, rows []filterRow) []filterRow {
 	var matching []filterRow
 	for i, d := range drawn {
 		if d.matches {
@@ -367,7 +374,7 @@ func drawFilterTable(rt *rapid.T, handle HandleType, threshold int64, label stri
 		}
 	}
 
-	return wt, matching
+	return matching
 }
 
 // columnOffset returns the offset of the chunk column named name.
@@ -442,11 +449,11 @@ func TestReaderFilterReturnsMatchingRows(t *testing.T) {
 		// two tables, and checks that both outputs of one filtered reader
 		// return the matching rows of each table and no others.
 		//
-		// 1. We draw a threshold and the rows of two tables. The rows of
-		//    each table hold at least one value above the threshold, and any
-		//    number at or below it, in a drawn order. The values drawn above
-		//    the threshold are the expected rows.
-		// 2. We push both tables.
+		// 1. We draw a threshold and the values of two tables. Each table
+		//    gets at least one value above the threshold, and any number at
+		//    or below it, in a drawn order.
+		// 2. We create and push both tables. The rows whose values were drawn
+		//    above the threshold are the expected rows.
 		// 3. We read both tables through Chunks with the clause and compare
 		//    the rows of each table with its expected rows. Two tables show
 		//    that the clause reaches every table and not only the first.
@@ -454,13 +461,18 @@ func TestReaderFilterReturnsMatchingRows(t *testing.T) {
 
 		handle := newTestHandle(rt)
 
-		// 1. draw rows on both sides
+		// 1. draw values on both sides
 		threshold := rapid.Int64Range(-1000, 1000).Draw(rt, "threshold")
-		first, firstMatching := drawFilterTable(rt, handle, threshold, "first")
-		second, secondMatching := drawFilterTable(rt, handle, threshold, "second")
-		expected := map[string][]filterRow{first.GetName(): firstMatching, second.GetName(): secondMatching}
+		firstDrawn := drawFilterValues(rt, threshold, "first")
+		secondDrawn := drawFilterValues(rt, threshold, "second")
 
-		// 2. push them
+		// 2. create and push the tables
+		first, firstRows := newFilterWriterTable(rt, newFilterTable(rt, handle), drawnValues(firstDrawn))
+		second, secondRows := newFilterWriterTable(rt, newFilterTable(rt, handle), drawnValues(secondDrawn))
+		expected := map[string][]filterRow{
+			first.GetName():  drawnMatchingRows(firstDrawn, firstRows),
+			second.GetName(): drawnMatchingRows(secondDrawn, secondRows),
+		}
 		pushWriterTables(t, handle, []WriterTable{first, second})
 		options := NewReaderOptions().
 			WithTables([]string{first.GetName(), second.GetName()}).
@@ -484,7 +496,7 @@ func TestReaderFilterReturnsMatchingRows(t *testing.T) {
 
 func TestReaderEmptyFilterReadsAllRows(t *testing.T) {
 	handle := newTestHandle(t)
-	wt, rows := filterWriterTable(t, newFilterTable(t, handle), []int64{-5, 0, 7})
+	wt, rows := newFilterWriterTable(t, newFilterTable(t, handle), []int64{-5, 0, 7})
 	pushWriterTables(t, handle, []WriterTable{wt})
 
 	reader, err := NewReader(handle, NewReaderDefaultOptions([]string{wt.GetName()}).WithFilter(""))
