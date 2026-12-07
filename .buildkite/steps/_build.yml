@@ -9,6 +9,7 @@ label: "{name} ({slug})"
 key: "build-{slug}"
 
 commands:
+  - bash scripts/teamcity/prepare-test-config.sh
   - echo \"+++ Start Services\"
   - bash scripts/tests/setup/start-services.sh
   - echo \"+++ Build\"

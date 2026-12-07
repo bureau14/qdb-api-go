@@ -61,6 +61,8 @@ GO_VERSIONS = [
 # Environment variable layering: global → step → os → os+step → platform compilers.
 GLOBAL_ENV: dict[str, str] = {
     "AWS_DEFAULT_REGION": "eu-west-1",
+    "CONFIG_INSECURE": "test-reports/qdbd-test-config.json",
+    "CONFIG_SECURE": "test-reports/qdbd-test-config.json",
 }
 
 STEP_ENV: dict[str, dict[str, str]] = {}
