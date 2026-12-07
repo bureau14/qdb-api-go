@@ -294,10 +294,10 @@ type filterRow struct {
 	v  int64
 }
 
-// filterTestColumns returns the columns of every filter test table: the
-// clauses compare "v", and "w" is a second column the filter does not name.
+// filterTestColumns returns the one column of every filter test table, "v",
+// which the clauses compare.
 func filterTestColumns() []WriterColumn {
-	return []WriterColumn{{ColumnName: "v", ColumnType: TsColumnInt64}, {ColumnName: "w", ColumnType: TsColumnDouble}}
+	return []WriterColumn{{ColumnName: "v", ColumnType: TsColumnInt64}}
 }
 
 // newFilterTable creates an empty filter test table and removes it when the
@@ -314,18 +314,16 @@ func newFilterTable(t testHelper, handle HandleType) string {
 // second from the epoch.
 func newFilterWriterTable(t testHelper, name string, values []int64) (WriterTable, []filterRow) {
 	idx := generateIndex(len(values), time.Unix(0, 0).UTC(), time.Second)
-	ws := make([]float64, len(values))
 	rows := make([]filterRow, len(values))
 	for i, v := range values {
-		ws[i] = float64(i)
 		rows[i] = filterRow{ns: idx[i].UnixNano(), v: v}
 	}
 
 	wt, err := NewWriterTable(name, filterTestColumns())
 	require.NoError(t, err)
 	require.NoError(t, wt.SetIndex(idx))
-	vd, wd := NewColumnDataInt64(values), NewColumnDataDouble(ws)
-	require.NoError(t, wt.SetDatas([]ColumnData{&vd, &wd}))
+	vd := NewColumnDataInt64(values)
+	require.NoError(t, wt.SetDatas([]ColumnData{&vd}))
 
 	return wt, rows
 }
