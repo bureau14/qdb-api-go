@@ -473,7 +473,7 @@ func TestReaderFilterReturnsMatchingRows(t *testing.T) {
 			first.GetName():  drawnMatchingRows(firstDrawn, firstRows),
 			second.GetName(): drawnMatchingRows(secondDrawn, secondRows),
 		}
-		pushWriterTables(t, handle, []WriterTable{first, second})
+		pushWriterTables(rt, handle, []WriterTable{first, second})
 		options := NewReaderOptions().
 			WithTables([]string{first.GetName(), second.GetName()}).
 			WithFilter(fmt.Sprintf("WHERE v > %d", threshold))

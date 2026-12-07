@@ -294,37 +294,18 @@ func newTestInteger(t *testing.T, handle HandleType) IntegerEntry {
 	return integer
 }
 
-// newTestWriterWithDefaultOptions creates a writer with default options and automatic cleanup.
-//
-// Decision rationale:
-//   - Provides a simple way to create writers with default options for testing.
-//   - Ensures automatic cleanup registration.
-//
-// Key assumptions:
-//   - Cleanup is automatically registered with t.Cleanup().
-//
-// Usage example:
-//
-//	writer := newTestWriterWithDefaultOptions(t)
-//	// No need for defer writer.Close() - cleanup is automatic
-func newTestWriterWithDefaultOptions(t *testing.T) Writer {
+// newTestWriterWithDefaultOptions returns a writer with default options. A
+// writer holds no resource, so the test cleans nothing up.
+func newTestWriterWithDefaultOptions(t testHelper) Writer {
 	t.Helper()
 
-	writer := NewWriterWithDefaultOptions()
-
-	// Note: Writer does not have a Close() method, no cleanup needed
-
-	return writer
+	return NewWriterWithDefaultOptions()
 }
 
-// pushWriterTables writes tables to server
-// In: t *testing.T - test context
-//
-//	handle HandleType - connection
-//	tables []WriterTable - data to push
-//
-// Ex: pushWriterTables(t, h, tables)
-func pushWriterTables(t *testing.T, handle HandleType, tables []WriterTable) {
+// pushWriterTables pushes tables to the server through a default writer, and
+// fails t when a table or the push fails. A property test passes its
+// *rapid.T, so that rapid reports the draw of a failing push.
+func pushWriterTables(t testHelper, handle HandleType, tables []WriterTable) {
 	t.Helper()
 
 	writer := newTestWriterWithDefaultOptions(t)
