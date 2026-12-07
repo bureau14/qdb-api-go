@@ -494,8 +494,8 @@ func openBulkReader(h HandleType, options ReaderOptions) (C.qdb_reader_handle_t,
 		}
 		cColumns = ptr
 	} else {
-		// No columns makes the C API read every column in its legacy layout,
-		// with "$table" first, and "$timestamp" after it in Arrow.
+		// No columns makes the C API read every column in the legacy layout
+		// that the Arrow doc comment describes.
 		cColumns = nil
 	}
 
