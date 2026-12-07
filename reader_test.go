@@ -1,9 +1,14 @@
 package qdb
 
 import (
+	"cmp"
+	"fmt"
+	"slices"
 	"testing"
 	"time"
 
+	"github.com/apache/arrow-go/v18/arrow"
+	"github.com/apache/arrow-go/v18/arrow/array"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"pgregory.net/rapid"
@@ -280,4 +285,249 @@ func TestReaderChunksBreakThenClose(t *testing.T) {
 			reader.Close()
 		})
 	})
+}
+
+// filterRow holds one row of a filter test: its timestamp in nanoseconds and
+// its "v" value.
+type filterRow struct {
+	ns int64
+	v  int64
+}
+
+// filterTestColumns returns the one column of every filter test table, "v",
+// which the clauses compare.
+func filterTestColumns() []WriterColumn {
+	return []WriterColumn{{ColumnName: "v", ColumnType: TsColumnInt64}}
+}
+
+// newFilterTable creates an empty filter test table and removes it when the
+// test ends.
+func newFilterTable(t testHelper, handle HandleType) string {
+	tbl, err := createTableOfWriterColumnsAndDefaultShardSize(handle, filterTestColumns())
+	require.NoError(t, err)
+	t.Cleanup(func() { assert.NoError(t, tbl.Remove()) })
+
+	return tbl.alias
+}
+
+// newFilterWriterTable returns rows to push into table name, with one row per
+// second from the epoch.
+func newFilterWriterTable(t testHelper, name string, values []int64) (WriterTable, []filterRow) {
+	idx := generateIndex(len(values), time.Unix(0, 0).UTC(), time.Second)
+	rows := make([]filterRow, len(values))
+	for i, v := range values {
+		rows[i] = filterRow{ns: idx[i].UnixNano(), v: v}
+	}
+
+	wt, err := NewWriterTable(name, filterTestColumns())
+	require.NoError(t, err)
+	require.NoError(t, wt.SetIndex(idx))
+	vd := NewColumnDataInt64(values)
+	require.NoError(t, wt.SetDatas([]ColumnData{&vd}))
+
+	return wt, rows
+}
+
+// drawnFilterValue is a drawn "v" value and whether the test drew it to match
+// the clause.
+type drawnFilterValue struct {
+	v       int64
+	matches bool
+}
+
+// drawFilterValues draws "v" values on both sides of threshold, in a drawn
+// order. At least one value lies above it. A table without a matching row
+// yields no chunk or record. The rows grouped by table would then have no key
+// for that table, while the expected rows have one.
+func drawFilterValues(rt *rapid.T, threshold int64, label string) []drawnFilterValue {
+	// The bounds only keep each run small.
+	above := rapid.SliceOfN(rapid.Int64Range(threshold+1, threshold+1000), 1, 16).Draw(rt, label+"/above")
+	below := rapid.SliceOfN(rapid.Int64Range(threshold-1000, threshold), 0, 16).Draw(rt, label+"/below")
+
+	drawn := make([]drawnFilterValue, 0, len(above)+len(below))
+	for _, v := range above {
+		drawn = append(drawn, drawnFilterValue{v: v, matches: true})
+	}
+	for _, v := range below {
+		drawn = append(drawn, drawnFilterValue{v: v, matches: false})
+	}
+
+	return rapid.Permutation(drawn).Draw(rt, label+"/order")
+}
+
+// drawnValues returns the "v" values of drawn, in order.
+func drawnValues(drawn []drawnFilterValue) []int64 {
+	values := make([]int64, len(drawn))
+	for i, d := range drawn {
+		values[i] = d.v
+	}
+
+	return values
+}
+
+// drawnMatchingRows returns the rows whose value was drawn to match the
+// clause, where rows[i] holds drawn[i].
+func drawnMatchingRows(drawn []drawnFilterValue, rows []filterRow) []filterRow {
+	var matching []filterRow
+	for i, d := range drawn {
+		if d.matches {
+			matching = append(matching, rows[i])
+		}
+	}
+
+	return matching
+}
+
+// columnOffset returns the offset of the chunk column named name.
+func columnOffset(t testHelper, rc ReaderChunk, name string) int {
+	i := slices.IndexFunc(rc.columnInfoByOffset, func(c ReaderColumn) bool { return c.Name() == name })
+	require.GreaterOrEqual(t, i, 0, "chunk has no column %q", name)
+
+	return i
+}
+
+// sortFilterRows orders rows by timestamp, because the reader promises no row
+// order.
+func sortFilterRows(rows map[string][]filterRow) map[string][]filterRow {
+	for _, rs := range rows {
+		slices.SortFunc(rs, func(a, b filterRow) int { return cmp.Compare(a.ns, b.ns) })
+	}
+
+	return rows
+}
+
+// chunkRowsByTable groups the rows of chunks by their "$table" value.
+func chunkRowsByTable(t testHelper, chunks []ReaderChunk) map[string][]filterRow {
+	rc, err := mergeReaderChunks(chunks)
+	require.NoError(t, err)
+	// Merging no chunks gives a chunk without columns to look up.
+	if rc.RowCount() == 0 {
+		return map[string][]filterRow{}
+	}
+
+	// The filter tests read without WithColumns, and such a reader puts
+	// "$table" in every chunk.
+	tables, err := GetColumnDataString(rc.data[columnOffset(t, rc, "$table")])
+	require.NoError(t, err)
+	values, err := GetColumnDataInt64(rc.data[columnOffset(t, rc, "v")])
+	require.NoError(t, err)
+
+	out := map[string][]filterRow{}
+	for i, ts := range rc.idx {
+		out[tables[i]] = append(out[tables[i]], filterRow{ns: ts.UnixNano(), v: values[i]})
+	}
+
+	return sortFilterRows(out)
+}
+
+// arrowColumnOffset returns the offset of the column of rec named name.
+func arrowColumnOffset(t testHelper, rec arrow.RecordBatch, name string) int {
+	i := rec.Schema().FieldIndices(name)
+	require.Len(t, i, 1, "record has no column %q", name)
+
+	return i[0]
+}
+
+// arrowRowsByTable groups the rows of recs by their "$table" value.
+func arrowRowsByTable(t testHelper, recs []arrow.RecordBatch) map[string][]filterRow {
+	out := map[string][]filterRow{}
+	for _, rec := range recs {
+		tables, ok := rec.Column(arrowColumnOffset(t, rec, "$table")).(*array.String)
+		require.True(t, ok)
+		stamps, ok := rec.Column(arrowColumnOffset(t, rec, "$timestamp")).(*array.Timestamp)
+		require.True(t, ok)
+		values, ok := rec.Column(arrowColumnOffset(t, rec, "v")).(*array.Int64)
+		require.True(t, ok)
+		for i := range int(rec.NumRows()) {
+			name := tables.Value(i)
+			// "$timestamp" holds nanoseconds, the unit of filterRow.ns.
+			out[name] = append(out[name], filterRow{ns: int64(stamps.Value(i)), v: values.Value(i)})
+		}
+	}
+
+	return sortFilterRows(out)
+}
+
+func TestReaderFilterReturnsMatchingRows(t *testing.T) {
+	rapid.Check(t, func(rt *rapid.T) {
+		// The test draws rows that match the clause and rows that do not, in
+		// two tables, and checks that both outputs of one filtered reader
+		// return the matching rows of each table and no others.
+		//
+		// 1. We draw a threshold and the values of two tables. Each table
+		//    gets at least one value above the threshold, and any number at
+		//    or below it, in a drawn order.
+		// 2. We create and push both tables. The rows whose values were drawn
+		//    above the threshold are the expected rows.
+		// 3. We read both tables through Chunks with the clause and compare
+		//    the rows of each table with its expected rows. Two tables show
+		//    that the clause reaches every table and not only the first.
+		// 4. We read them again through Arrow and compare the same way.
+
+		handle := newTestHandle(rt)
+
+		// 1. draw values on both sides
+		// The bounds only keep the drawn values small.
+		threshold := rapid.Int64Range(-1000, 1000).Draw(rt, "threshold")
+		firstDrawn := drawFilterValues(rt, threshold, "first")
+		secondDrawn := drawFilterValues(rt, threshold, "second")
+
+		// 2. create and push the tables
+		first, firstRows := newFilterWriterTable(rt, newFilterTable(rt, handle), drawnValues(firstDrawn))
+		second, secondRows := newFilterWriterTable(rt, newFilterTable(rt, handle), drawnValues(secondDrawn))
+		expected := map[string][]filterRow{
+			first.GetName():  drawnMatchingRows(firstDrawn, firstRows),
+			second.GetName(): drawnMatchingRows(secondDrawn, secondRows),
+		}
+		pushWriterTables(rt, handle, []WriterTable{first, second})
+		options := NewReaderOptions().
+			WithTables([]string{first.GetName(), second.GetName()}).
+			WithFilter(fmt.Sprintf("WHERE v > %d", threshold))
+
+		// 3. read through Chunks
+		chunkReader, err := NewReader(handle, options)
+		require.NoError(rt, err)
+		defer chunkReader.Close()
+		assert.Equal(rt, expected, chunkRowsByTable(rt, collectChunks(rt, &chunkReader)))
+
+		// 4. read through Arrow
+		arrowReader, err := NewReader(handle, options)
+		require.NoError(rt, err)
+		defer arrowReader.Close()
+		recs := collectArrow(rt, &arrowReader)
+		defer releaseRecords(recs)
+		assert.Equal(rt, expected, arrowRowsByTable(rt, recs))
+	})
+}
+
+func TestReaderEmptyFilterReadsAllRows(t *testing.T) {
+	handle := newTestHandle(t)
+	wt, rows := newFilterWriterTable(t, newFilterTable(t, handle), []int64{-5, 0, 7})
+	pushWriterTables(t, handle, []WriterTable{wt})
+
+	reader, err := NewReader(handle, NewReaderDefaultOptions([]string{wt.GetName()}).WithFilter(""))
+	require.NoError(t, err)
+	defer reader.Close()
+
+	assert.Equal(t, map[string][]filterRow{wt.GetName(): rows}, chunkRowsByTable(t, collectChunks(t, &reader)))
+}
+
+func TestReaderInvalidFilterIsInvalidQuery(t *testing.T) {
+	handle := newTestHandle(t)
+
+	cases := []struct {
+		name   string
+		filter string
+	}{
+		{"missing_where_keyword", "v > 1"},
+		{"trailing_text_after_condition", "WHERE v > 1 junk"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			name := newFilterTable(t, handle)
+
+			_, err := NewReader(handle, NewReaderDefaultOptions([]string{name}).WithFilter(tc.filter))
+			assert.ErrorIs(t, err, ErrInvalidQuery)
+		})
+	}
 }
