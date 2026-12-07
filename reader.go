@@ -344,9 +344,10 @@ func (ro ReaderOptions) WithTimeRange(start, end time.Time) ReaderOptions {
 }
 
 // WithFilter sets the WHERE clause that the rows of every table must match,
-// written as the C API takes it, such as "WHERE value > 10". An empty clause
-// reads every row. NewReader fails with ErrInvalidQuery when the clause does
-// not parse.
+// written as the C API takes it, such as "WHERE value > 10". The clause
+// selects rows within the time range that WithTimeRange sets. An empty clause
+// selects every row in that range. NewReader fails with ErrInvalidQuery when
+// the clause does not parse.
 func (ro ReaderOptions) WithFilter(filter string) ReaderOptions {
 	ro.filter = filter
 
@@ -455,8 +456,6 @@ func openBulkReader(h HandleType, options ReaderOptions) (C.qdb_reader_handle_t,
 	// `ranges` is a Go pointer and takes a normal assignment. Zeroing gives the
 	// write barrier a nil prior value to read instead of uninitialized memory.
 	cTables := qdbAllocBufferZeroed[C.qdb_bulk_reader_table_t](h, tableCount)
-	// releaseCPtr keeps the C pointer out of the defer record, which the GC
-	// scans.
 	defer releaseCPtr(h, unsafe.Pointer(cTables))()
 	tblSlice := unsafe.Slice(cTables, tableCount)
 
@@ -494,8 +493,8 @@ func openBulkReader(h HandleType, options ReaderOptions) (C.qdb_reader_handle_t,
 		}
 		cColumns = ptr
 	} else {
-		// No columns makes the C API read every column in the legacy layout
-		// that the Arrow doc comment describes.
+		// Without columns, the C API reads every data column, after "$table"
+		// and, in Arrow, "$timestamp", as the doc comment of Reader.Arrow says.
 		cColumns = nil
 	}
 
