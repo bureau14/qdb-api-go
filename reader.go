@@ -21,6 +21,7 @@ import (
 	"errors"
 	"fmt"
 	"iter"
+	"runtime"
 	"time"
 	"unsafe"
 )
@@ -298,6 +299,7 @@ type ReaderOptions struct {
 	columns    []string  // columns to read
 	rangeStart time.Time // range start (inclusive)
 	rangeEnd   time.Time // range end (exclusive)
+	filter     string    // WHERE clause for every table ("" = all rows)
 }
 
 // NewReaderOptions creates reader options with defaults.
@@ -338,6 +340,17 @@ func (ro ReaderOptions) WithColumns(columns []string) ReaderOptions {
 func (ro ReaderOptions) WithTimeRange(start, end time.Time) ReaderOptions {
 	ro.rangeStart = start
 	ro.rangeEnd = end
+
+	return ro
+}
+
+// WithFilter sets the WHERE clause that the rows of every table must match,
+// written as the C API takes it, such as "WHERE value > 10". The clause
+// selects rows within the time range that WithTimeRange sets. An empty clause
+// selects every row in that range. NewReader fails with ErrInvalidQuery when
+// the clause does not parse.
+func (ro ReaderOptions) WithFilter(filter string) ReaderOptions {
+	ro.filter = filter
 
 	return ro
 }
@@ -426,41 +439,40 @@ func NewReader(h HandleType, options ReaderOptions) (Reader, error) {
 // temporary C allocation is released before returning; the C API keeps its
 // own copy. The returned cursor is released by Reader.Close.
 func openBulkReader(h HandleType, options ReaderOptions) (C.qdb_reader_handle_t, error) {
-	// Only ever a single range, so we can stack-allocate it and share directly with
-	// the C API invocation.
 	var cRanges [1]C.qdb_ts_range_t
 	var cRangeCount C.qdb_size_t = 0
 
-	// Important: we pass a null-pointer to the C API in case no ranges are provided.
-	//
-	// By relying on the functionality of qdb_bulk reader's C implementation that null
-	// ranges implies "forever", we avoid the issue of having to find a way to
-	// "represent" a forever range
+	// A NULL range pointer makes the C API read the whole time span of each
+	// table, so no range has to stand for "forever".
 	var cRangePtr *C.qdb_ts_range_t = nil
 
-	// But if a range is provided, set the pointer accordingly.
+	var pinner runtime.Pinner
+	defer pinner.Unpin()
+
 	if !options.rangeStart.IsZero() && !options.rangeEnd.IsZero() {
 		cRanges[0] = toQdbRange(options.rangeStart, options.rangeEnd)
-
-		// Points to stack-allocated value
+		// cgo lets C memory hold a Go pointer only to pinned memory, and the
+		// C table buffer holds this one until the call returns.
+		pinner.Pin(&cRanges[0])
 		cRangePtr = &cRanges[0]
 		cRangeCount = 1
 	}
 
-	// Step 3: Initialize `C.qdb_bulk_reader_table_t` structs. Even though our C API allows for using
-	// different ranges per table, we use a fixed range for all tables. As such, we can reuse the
-	// previously constructed time ranges for all tables.  The table array itself is allocated via
-	// the QuasarDB allocator so it is compatible with the C API.  Each table name must also be
-	// allocated using qdbCopyString and is immediately deferred for release.
 	tableCount := len(options.tables)
-	// Zeroed C memory: the table name is stored barrier-free via setCPtr, but
-	// `ranges` keeps a normal assignment (it is a Go pointer that the barrier
-	// must shade); zeroing makes that assignment safe (the barrier reads a nil
-	// prior value, not uninitialized garbage). Freed via releaseCPtr so no C
-	// pointer sits in a GC-scanned defer record.
+	// The name and the filter are stored barrier-free with setCPtr, while
+	// `ranges` is a Go pointer and takes a normal assignment. Zeroing gives the
+	// write barrier a nil prior value to read instead of uninitialized memory.
 	cTables := qdbAllocBufferZeroed[C.qdb_bulk_reader_table_t](h, tableCount)
 	defer releaseCPtr(h, unsafe.Pointer(cTables))()
 	tblSlice := unsafe.Slice(cTables, tableCount)
+
+	// Every table points at one C copy of the clause. An empty clause leaves
+	// each filter NULL in the zeroed buffer, which the C API reads as all rows.
+	var cFilter *C.char
+	if options.filter != "" {
+		cFilter = qdbCopyString(h, options.filter)
+		defer releaseCPtr(h, unsafe.Pointer(cFilter))()
+	}
 
 	for i, tbl := range options.tables {
 		name := qdbCopyString(h, tbl)
@@ -469,11 +481,11 @@ func openBulkReader(h HandleType, options ReaderOptions) (C.qdb_reader_handle_t,
 		setCPtr(unsafe.Pointer(&tblSlice[i].name), unsafe.Pointer(name))
 		tblSlice[i].ranges = cRangePtr
 		tblSlice[i].range_count = cRangeCount
+		if cFilter != nil {
+			setCPtr(unsafe.Pointer(&tblSlice[i].filter), unsafe.Pointer(cFilter))
+		}
 	}
 
-	// Step 4: Initialize `columns` arguments.  Column names are optional.  If provided we allocate
-	// an array of char* pointers and copy each string using qdbCopyString.  The allocated memory is
-	// freed immediately after calling into the C API.
 	columnCount := len(options.columns)
 	var cColumns **C.char
 	if columnCount > 0 {
@@ -488,12 +500,11 @@ func openBulkReader(h HandleType, options ReaderOptions) (C.qdb_reader_handle_t,
 		}
 		cColumns = ptr
 	} else {
+		// Without columns, the C API reads every data column, after "$table"
+		// and, in Arrow, "$timestamp", as the doc comment of Reader.Arrow says.
 		cColumns = nil
 	}
 
-	// Step 5: invoke qdb_bulk_reader_fetch() which initializes the native reader handle.  After
-	// this call the C API manages its own copy of the provided tables and columns so we can
-	// safely release our temporary allocations via the deferred qdbRelease calls.
 	var readerHandle C.qdb_reader_handle_t
 
 	errCode := C.qdb_bulk_reader_fetch(
@@ -505,7 +516,7 @@ func openBulkReader(h HandleType, options ReaderOptions) (C.qdb_reader_handle_t,
 		&readerHandle,
 	)
 
-	err := wrapError(errCode, "reader_init", "tables", tableCount)
+	err := wrapError(errCode, "reader_init", "tables", tableCount, "filter", options.filter)
 	if err != nil {
 		return nil, err
 	}
