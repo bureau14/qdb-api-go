@@ -64,6 +64,7 @@ import (
 	"runtime/debug"
 	"slices"
 	"sort"
+	"sync"
 	"testing"
 	"time"
 	"unsafe"
@@ -89,21 +90,32 @@ const (
 func newTestHandle(t testHelper) HandleType {
 	t.Helper()
 
+	handle, _ := newTestHandleWithClose(t)
+
+	return handle
+}
+
+// newTestHandleWithClose shares one close operation between explicit release
+// and automatic cleanup. Closing a copied HandleType twice accesses freed C memory.
+func newTestHandleWithClose(t testHelper) (HandleType, func() error) {
+	t.Helper()
+
 	handle, err := SetupHandle(insecureURI, 120*time.Second)
 	require.NoError(t, err)
+	closeHandle := sync.OnceValue(handle.Close)
 
 	// Use type assertion to access Cleanup method
 	switch v := t.(type) {
 	case *testing.T:
 		v.Cleanup(func() {
-			err := handle.Close()
+			err := closeHandle()
 			if err != nil && !errors.Is(err, ErrInvalidHandle) {
 				v.Errorf("Failed to close handle: %v", err)
 			}
 		})
 	case *rapid.T:
 		v.Cleanup(func() {
-			err := handle.Close()
+			err := closeHandle()
 			if err != nil && !errors.Is(err, ErrInvalidHandle) {
 				v.Errorf("Failed to close handle: %v", err)
 			}
@@ -114,7 +126,7 @@ func newTestHandle(t testHelper) HandleType {
 		t.Logf("Warning: test context type %T does not support Cleanup, handle may leak", t)
 	}
 
-	return handle
+	return handle, closeHandle
 }
 
 // newTestDirectHandle returns a DirectHandle connected to the first
