@@ -351,7 +351,7 @@ func sampleColumnData(ctype TsColumnType, n int) ColumnData { //nolint:ireturn /
 
 func TestReaderArrowBatchesSurviveReaderAndHandleClose(t *testing.T) {
 	rapid.Check(t, func(rt *rapid.T) {
-		handle := newTestHandle(rt)
+		handle, closeHandle := newTestHandleWithClose(rt)
 		tables := genPopulatedTables(rt, handle)
 		pushWriterTables(t, handle, tables)
 
@@ -360,7 +360,7 @@ func TestReaderArrowBatchesSurviveReaderAndHandleClose(t *testing.T) {
 
 		recs := collectArrow(rt, &reader)
 		reader.Close()
-		require.NoError(rt, handle.Close())
+		require.NoError(rt, closeHandle())
 		runtime.GC()
 
 		assert.Equal(rt, writerTablesRowCount(tables), totalRows(recs))
@@ -441,7 +441,7 @@ func TestReaderMissingTableIsAliasNotFound(t *testing.T) {
 // the handle and a GC cycle are gone.
 func TestReaderArrowLargeBatchesSurviveClose(t *testing.T) {
 	const rows, batchSize = 20000, 4096
-	handle := newTestHandle(t)
+	handle, closeHandle := newTestHandleWithClose(t)
 	cols := []WriterColumn{{ColumnName: "s", ColumnType: TsColumnString}, {ColumnName: "b", ColumnType: TsColumnBlob}}
 	tbl, err := createTableOfWriterColumnsAndDefaultShardSize(handle, cols)
 	require.NoError(t, err)
@@ -466,7 +466,7 @@ func TestReaderArrowLargeBatchesSurviveClose(t *testing.T) {
 	require.NoError(t, err)
 	recs := collectArrow(t, &reader)
 	reader.Close()
-	require.NoError(t, handle.Close())
+	require.NoError(t, closeHandle())
 	runtime.GC()
 	debug.FreeOSMemory()
 
